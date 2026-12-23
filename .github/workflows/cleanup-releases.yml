@@ -1,0 +1,85 @@
+# 由 Gemini 生成
+name: Cleanup Old Releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      before_date:
+        description: '必填：删除此日期之前的 Release (严格格式: YYYY-MM-DD)'
+        required: true
+        type: string
+      dry_run:
+        description: '演习模式（勾选 = 仅打印名单不删除，取消勾选 = 真实删除）'
+        required: true
+        type: boolean
+        default: true
+      delete_tags:
+        description: '是否同时删除对应的 Git Tag'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Filter and delete old releases
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const dateStr = "${{ inputs.before_date }}".trim();
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+              core.setFailed(`日期格式错误: "${dateStr}"，请严格使用 YYYY-MM-DD 格式（例如 2026-10-15）`);
+              return;
+            }
+
+            const cutoff = new Date(`${dateStr}T00:00:00Z`);
+            if (isNaN(cutoff.getTime())) {
+              core.setFailed(`无效的日期: "${dateStr}"`);
+              return;
+            }
+
+            const dryRun = ${{ inputs.dry_run }};
+            const deleteTags = ${{ inputs.delete_tags }};
+
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              per_page: 100
+            });
+
+            let matchCount = 0;
+            for (const rel of releases) {
+              const createdAt = new Date(rel.created_at);
+              if (createdAt < cutoff) {
+                matchCount++;
+                if (dryRun) {
+                  console.log(`[演习模式] 将删除 Release: ${rel.tag_name} (创建时间: ${rel.created_at})`);
+                } else {
+                  await github.rest.repos.deleteRelease({
+                    owner: context.repo.owner,
+                    repo: context.repo.repo,
+                    release_id: rel.id
+                  });
+                  console.log(`[已删除] Release: ${rel.tag_name}`);
+
+                  if (deleteTags) {
+                    try {
+                      await github.rest.git.deleteRef({
+                        owner: context.repo.owner,
+                        repo: context.repo.repo,
+                        ref: `tags/${rel.tag_name}`
+                      });
+                      console.log(`[已删除] Tag: ${rel.tag_name}`);
+                    } catch (e) {
+                      console.log(`[跳过] Tag ${rel.tag_name} 不存在或已删除`);
+                    }
+                  }
+                }
+              }
+            }
+            console.log(`处理完成，共匹配到 ${matchCount} 个符合条件的 Release。`);
+
